@@ -1,0 +1,32 @@
+name: PriceMap Daily 10PM Health & Prices Report
+
+on:
+  schedule:
+    # 20:00 UTC = 10:00 PM Egypt Time (Cairo UTC+2)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  daily-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Generate PriceMap Daily Health & Prices Report
+        run: node scripts/daily-report.mjs
+      - name: Publish Report Issue (triggers GitHub Mobile App notification)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE=$(cat /tmp/report_title.txt)
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "$TITLE" \
+            --body-file /tmp/report_body.md
