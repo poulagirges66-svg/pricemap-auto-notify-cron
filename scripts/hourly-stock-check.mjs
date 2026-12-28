@@ -161,7 +161,7 @@ async function collectUrls() {
       const d = await r.json();
       const arr = Array.isArray(d?.[key]) ? d[key] : [];
       for (const item of arr) {
-        const offers = Array.isArray(item?.offers) ? item.offers : [];
+        const offers = Array.isArray(item?.o) ? item.o : (Array.isArray(item?.offers) ? item.offers : []);
         for (const o of offers) {
           if (!Array.isArray(o) || o[2] === 0) continue;
           const u = String(o[3] || "").trim();
