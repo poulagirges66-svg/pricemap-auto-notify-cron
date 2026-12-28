@@ -1,0 +1,28 @@
+name: PriceMap Hourly Stock & Price Check
+
+on:
+  schedule:
+    # Runs every hour 24/7 to detect "نفذت الكمية" / "Out of stock" on live store pages
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pricemap-hourly-stock
+  cancel-in-progress: false
+
+jobs:
+  hourly-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check live store stock & sync to PriceMap server
+        env:
+          AUTO_NOTIFY_KEY: ${{ secrets.AUTO_NOTIFY_KEY }}
+        run: node scripts/hourly-stock-check.mjs
