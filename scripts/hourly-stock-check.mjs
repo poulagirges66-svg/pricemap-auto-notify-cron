@@ -223,9 +223,12 @@ async function main() {
     }
   }
 
-  const syncRes = await fetch(`${ADMIN}/api/cron/stock-sync?key=${encodeURIComponent(KEY)}`, {
+  const syncRes = await fetch(`${ADMIN}/api/cron/stock-sync`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-PriceMap-Cron-Key": KEY
+    },
     body: JSON.stringify({ checkedCount: urls.length, oosUrls })
   });
   const syncJson = await syncRes.json().catch(() => ({}));
