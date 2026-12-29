@@ -1,9 +1,9 @@
-name: PriceMap Daily 10PM Health & Prices Report
+name: PriceMap Daily 12AM Full Audit & Prices Report
 
 on:
   schedule:
-    # 20:00 UTC = 10:00 PM Egypt Time (Cairo UTC+2)
-    - cron: "0 20 * * *"
+    # 22:00 UTC = 12:00 AM Midnight Egypt Time (Cairo UTC+2)
+    - cron: "0 22 * * *"
   workflow_dispatch:
 
 permissions:
@@ -13,15 +13,15 @@ permissions:
 jobs:
   daily-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Generate PriceMap Daily Health & Prices Report
+      - name: Run Full PriceMap Midnight Audit & Price Review
         run: node scripts/daily-report.mjs
-      - name: Publish Report Issue (triggers GitHub Mobile App notification)
+      - name: Publish Detailed Report Issue (triggers GitHub Mobile App notification)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -9,10 +9,11 @@ const SECTIONS = [
   { key: "tablets", label: "📲 التابلت", path: "/data/tablets.json" },
   { key: "watches", label: "⌚ الساعات", path: "/data/watches.json" },
   { key: "headphones", label: "🎧 السماعات", path: "/data/headphones.json" },
+  { key: "used", label: "♻️ المستعمل", path: "/data/used-list.json" },
   { key: "deals", label: "🔥 العروض", path: "/data/deals.json" }
 ];
 
-async function timedFetchJson(url, timeoutMs = 15000) {
+async function timedFetchJson(url, timeoutMs = 18000) {
   const t0 = Date.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -47,6 +48,18 @@ function fmt(n) {
   return Math.round(Number(n) || 0).toLocaleString("en-US");
 }
 
+function minOfferPrice(item) {
+  const direct = Number(item?.best_price_egp || item?.lowest_price_egp || item?.low || item?.p || 0);
+  if (direct > 0) return direct;
+  const offers = Array.isArray(item?.o) ? item.o : (Array.isArray(item?.offers) ? item.offers : []);
+  let best = 0;
+  for (const o of offers) {
+    const p = Array.isArray(o) ? Number(o[1] || 0) : Number(o?.p || o?.price || 0);
+    if (p > 0 && (best === 0 || p < best)) best = p;
+  }
+  return best;
+}
+
 async function main() {
   const now = new Date();
   const cairoDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo" }).format(now);
@@ -57,6 +70,7 @@ async function main() {
   }).format(now);
 
   const issues = [];
+  const priceWarnings = [];
   const sectionLines = [];
   let topDrops = [];
 
@@ -64,26 +78,36 @@ async function main() {
     const r = await timedFetchJson(SITE + s.path);
     if (!r.ok) {
       issues.push(`❌ فشل تحميل ${s.label} (${s.path}): ${r.error}`);
-      sectionLines.push(`| ${s.label} | ❌ خطأ (${r.error}) | — | ${r.ms}ms |`);
+      sectionLines.push(`| ${s.label} | ❌ خطأ (${r.error}) | — | — | ${r.ms}ms |`);
       continue;
     }
     const root = r.json || {};
     let total = 0;
     let priced = 0;
     let zeroPrice = 0;
+    let noImage = 0;
+    let anomalies = 0;
 
     if (s.key === "phones") {
       const map = root.prices || root.data || {};
-      const vals = Object.values(map);
-      total = vals.length;
-      for (const v of vals) {
+      const entries = Object.entries(map);
+      total = entries.length;
+      for (const [id, v] of entries) {
         const p = Number(v?.best?.p || 0);
-        if (p > 0) priced++; else zeroPrice++;
+        if (p > 0) {
+          priced++;
+          if (p > 350000) {
+            anomalies++;
+            if (priceWarnings.length < 8) priceWarnings.push(`موبايل بسعر غير منطقي: \`${id}\` (${fmt(p)} ج)`);
+          }
+        } else {
+          zeroPrice++;
+        }
       }
       if (root.built_at) {
         const ageH = (Date.now() - Date.parse(root.built_at)) / 3600000;
-        if (Number.isFinite(ageH) && ageH > 48) {
-          issues.push(`⚠️ بيانات الموبايلات قديمة منذ ${Math.round(ageH)} ساعة (${root.built_at})`);
+        if (Number.isFinite(ageH) && ageH > 36) {
+          issues.push(`⚠️ بيانات أسعار الموبايلات لم تتحدث منذ ${Math.round(ageH)} ساعة (${root.built_at})`);
         }
       }
     } else if (s.key === "deals") {
@@ -92,29 +116,52 @@ async function main() {
       total = cmp.length + drp.length;
       priced = cmp.length;
       topDrops = cmp
-        .filter(x => Number(x?.saving) > 0 && x?.name)
+        .filter(x => Number(x?.saving) >= 500 && Number(x?.price) >= 4500 && x?.name)
         .sort((a, b) => Number(b.saving) - Number(a.saving))
-        .slice(0, 5);
+        .slice(0, 6);
+    } else if (s.key === "used") {
+      const arr = Array.isArray(root.rows) ? root.rows : (Array.isArray(root.items) ? root.items : (Array.isArray(root) ? root : []));
+      total = arr.length;
+      for (const it of arr) {
+        const p = Array.isArray(it) ? Number(it[3] || 0) : Number(it?.p || it?.price || 0);
+        if (p > 0) priced++; else zeroPrice++;
+      }
     } else {
       const arr = Array.isArray(root[s.key]) ? root[s.key] : (Array.isArray(root.items) ? root.items : []);
       total = arr.length;
       for (const it of arr) {
-        const p = Number(it?.best_price_egp || it?.lowest_price_egp || 0);
-        if (p > 0) priced++; else zeroPrice++;
+        const p = minOfferPrice(it);
+        if (p > 0) {
+          priced++;
+          if (s.key === "laptops" && (p < 5000 || p > 450000)) {
+            anomalies++;
+            if (priceWarnings.length < 8) priceWarnings.push(`لابتوب بسعر شاذ: **${it.m || it.model || it.id}** (${fmt(p)} ج)`);
+          }
+        } else {
+          zeroPrice++;
+        }
+        if (!it?.img && !(Array.isArray(it?.imgs) && it.imgs.length > 0)) noImage++;
+      }
+      if (noImage > 0 && s.key === "laptops") {
+        priceWarnings.push(`قسم اللابتوب: ${noImage} جهاز بدون صورة أصلية (بيتم تعويضهم تلقائياً بصور الموديل الشقيق في التطبيق)`);
       }
     }
 
     if (total === 0) issues.push(`❌ قسم ${s.label} فارغ (0 أجهزة)!`);
-    if (s.key !== "deals" && zeroPrice > Math.max(5, total * 0.25)) {
+    if (s.key !== "deals" && s.key !== "used" && zeroPrice > Math.max(5, total * 0.25)) {
       issues.push(`⚠️ قسم ${s.label} فيه ${zeroPrice} جهاز بدون سعر من أصل ${total}`);
     }
-    sectionLines.push(`| ${s.label} | ✅ ${fmt(total)} | ${fmt(priced)} مسعّر | ${r.ms}ms |`);
+    const extraInfo = anomalies > 0 ? `⚠️ ${anomalies} شاذ` : (zeroPrice > 0 && s.key !== "deals" ? `${zeroPrice} بلا سعر` : "✅ ممتاز");
+    sectionLines.push(`| ${s.label} | ${fmt(total)} | ${fmt(priced)} | ${extraInfo} | ${r.ms}ms |`);
   }
 
-  // Server health checks
-  const cfgRes = await timedFetchJson(`${ADMIN}/api/config`);
-  const ovRes = await timedFetchJson(`${ADMIN}/api/overrides`);
-  const privRes = await timedFetchStatus(`${ADMIN}/privacy`);
+  // Server & Stock Health Checks
+  const [cfgRes, ovRes, stockRes, privRes] = await Promise.all([
+    timedFetchJson(`${ADMIN}/api/config`),
+    timedFetchJson(`${ADMIN}/api/overrides`),
+    timedFetchJson(`${ADMIN}/api/stock-status`),
+    timedFetchStatus(`${ADMIN}/privacy`)
+  ]);
 
   const serverLines = [];
   if (!cfgRes.ok) {
@@ -123,6 +170,7 @@ async function main() {
   } else {
     const c = cfgRes.json || {};
     serverLines.push(`- ✅ \`/api/config\`: يعمل بنجاح (${cfgRes.ms}ms) · الصيانة: ${c.maintenance ? "🔴 مفعّلة" : "🟢 مغلقة"} · التحديث الإجباري: ${c.forceUpdate ? "🔴 مفعّل" : "🟢 مغلق"}`);
+    serverLines.push(`- ⚡ **نبض السوق اليوم:** ${c.showMarketPulse === false ? "مخفي" : "ظاهر"} · أقل سنة: **${c.pulseMinYear ?? 2025}** · جهاز مثبّت: ${c.pulsePinnedId ? `\`${c.pulsePinnedId}\`` : "تلقائي"}`);
     if (c.maintenance) issues.push("⚠️ وضع الصيانة مفعّل حالياً على التطبيق!");
     if (c.forceUpdate) issues.push("⚠️ التحديث الإجباري مفعّل حالياً على التطبيق!");
   }
@@ -135,6 +183,22 @@ async function main() {
     serverLines.push(`- ✅ \`/api/overrides\`: يعمل بنجاح (${ovRes.ms}ms) · التعديلات اليدوية النشطة: **${ovCount}**`);
   }
 
+  let stockSummaryLine = "- ❌ تعذر قراءة حالة فحص المخزون المباشر";
+  if (!stockRes.ok) {
+    issues.push(`⚠️ مسار فحص المخزون (/api/stock-status) لا يستجيب: ${stockRes.error}`);
+  } else {
+    const st = stockRes.json || {};
+    const oosMap = st.oosUrls || {};
+    const oosKeys = Object.keys(oosMap);
+    const dreamCount = oosKeys.filter(u => u.toLowerCase().includes("dream2000")).length;
+    const ageMin = st.updatedAt ? Math.round((Date.now() - Date.parse(st.updatedAt)) / 60000) : null;
+    if (ageMin != null && ageMin > 180) {
+      issues.push(`⚠️ فحص المخزون التلقائي متوقف منذ ${Math.round(ageMin / 60)} ساعة!`);
+    }
+    stockSummaryLine = `- ✅ \`/api/stock-status\`: تم فحص **${fmt(st.checkedCount || 0)}** رابط · مستبعد **${fmt(oosKeys.length)}** عرض نافذ (منهم **${fmt(dreamCount)}** في Dream 2000) · آخر تحديث منذ ${ageMin != null ? `${ageMin} دقيقة` : "—"}`;
+  }
+  serverLines.push(stockSummaryLine);
+
   if (!privRes.ok) {
     issues.push(`⚠️ صفحة سياسة الخصوصية (/privacy) أرجعت HTTP ${privRes.status}`);
     serverLines.push(`- ❌ \`/privacy\`: HTTP ${privRes.status}`);
@@ -143,29 +207,34 @@ async function main() {
   }
 
   const statusEmoji = issues.length === 0 ? "✅" : "🚨";
-  const title = `${statusEmoji} تقرير PriceMap اليومي — ${cairoDate}${issues.length > 0 ? ` (${issues.length} تنبيه)` : " (سليم 100%)"}`;
+  const title = `${statusEmoji} مراجعة PriceMap اليومية (12:00 ص) — ${cairoDate}${issues.length > 0 ? ` (${issues.length} مشكلة)` : " (سليم 100%)"}`;
 
   const body = [
     `@poulagirges66-svg`,
     ``,
-    `### 🕙 التقرير اليومي التلقائي — ${cairoTime}`,
+    `### 🕛 المراجعة الشاملة التلقائية (12:00 منتصف الليل بتوقيت مصر) — ${cairoTime}`,
     ``,
     `## 1. تنبيهات الأخطاء والمشاكل`,
     issues.length === 0
-      ? `✅ **مفيش أي أخطاء أو مشاكل النهاردة!** كل الأقسام وسيرفر PriceMap شغالين بكفاءة 100%.`
+      ? `✅ **مفيش أي أخطاء أو مشاكل النهاردة!** السيرفر، فحص المخزون، وكل الأقسام شغالين بكفاءة 100%.`
       : issues.map(x => `- ${x}`).join("\n"),
     ``,
-    `## 2. حالة السيرفر (Cloud Run)`,
+    `## 2. حالة السيرفر وفحص المخزون المباشر (Dream 2000 & المتاجر)`,
     ...serverLines,
     ``,
-    `## 3. مراجعة الأسعار والأقسام`,
-    `| القسم | الحالة / العدد | المسعّر | سرعة التحميل |`,
-    `|---|---|---|---|`,
+    `## 3. مراجعة الأسعار والأقسام (7 مصادر)`,
+    `| القسم | الإجمالي | المسعّر | ملاحظات الأسعار | السرعة |`,
+    `|---|---|---|---|---|`,
     ...sectionLines,
+    ...(priceWarnings.length > 0 ? [
+      ``,
+      `### 🔎 ملاحظات تدقيق الأسعار والصور`,
+      ...priceWarnings.map(w => `- ${w}`)
+    ] : []),
     ``,
-    `## 4. 🔥 أقوى 5 تخفيضات اليوم`,
+    `## 4. 🔥 أقوى 6 تخفيضات حديثة اليوم (سمارت فون فقط)`,
     topDrops.length === 0
-      ? `- لا توجد بيانات تخفيضات حالياً`
+      ? `- لا توجد تخفيضات حديثة مسجّلة حالياً`
       : topDrops.map((d, i) => `${i + 1}. **${d.name}** — ${fmt(d.price)} جنيه (توفير **${fmt(d.saving)} ج** · ${d.store || "—"})`).join("\n"),
     ``,
     `---`,
@@ -174,7 +243,7 @@ async function main() {
 
   fs.writeFileSync("/tmp/report_title.txt", title, "utf8");
   fs.writeFileSync("/tmp/report_body.md", body, "utf8");
-  console.log("Generated report:", title);
+  console.log("Generated midnight audit report:", title);
 }
 
 main().catch(e => {
