@@ -2,25 +2,68 @@ const SITE = "https://pricemap.surge.sh";
 const ADMIN = "https://pricemap-admin-422585210203.us-east1.run.app";
 const KEY = process.env.AUTO_NOTIFY_KEY || "";
 
-// Detects out-of-stock wording in Arabic & English across Egyptian electronics stores
-const OOS_PATTERNS = [
-  /نفذت\s*الكمية/i,
-  /نفدت\s*الكمية/i,
-  /غير\s*متوفر(?:\s*حاليا|\s*حاليًا)?/i,
-  /غير\s*متاح(?:\s*حاليا|\s*حاليًا)?/i,
-  /انتهت\s*الكمية/i,
-  /out\s*of\s*stock/i,
-  /sold\s*out/i,
-  /currently\s*unavailable/i,
-  /temporarily\s*out\s*of\s*stock/i,
-  /schema\.org\/OutOfStock/i,
-  /"availability"\s*:\s*"[^"]*OutOfStock"/i
-];
+// Structured product-only availability checker (never scans whole HTML for generic words like
+// "غير متاح" or "sold out" that can appear in related/suggested product carousels).
+function findProductNodes(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const item of node) findProductNodes(item, out);
+    return out;
+  }
+  const t = node["@type"];
+  const isProduct = t === "Product" || (Array.isArray(t) && t.includes("Product"));
+  if (isProduct) out.push(node);
+  if (Array.isArray(node["@graph"])) findProductNodes(node["@graph"], out);
+  return out;
+}
 
-const IN_STOCK_PATTERNS = [
-  /schema\.org\/InStock/i,
-  /"availability"\s*:\s*"[^"]*InStock"/i
-];
+export function evaluateProductHtmlStock(html) {
+  const src = String(html || "");
+  if (!src) return { oos: false, reason: "empty-uncertain" };
+
+  // 1. Authoritative JSON-LD @type=Product offers.availability
+  const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = ldRe.exec(src)) !== null) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      const products = findProductNodes(parsed);
+      if (products.length > 0) {
+        const primary = products[0];
+        const offers = Array.isArray(primary.offers)
+          ? primary.offers
+          : primary.offers
+            ? [primary.offers]
+            : [];
+        const avails = offers
+          .map(o => String(o?.availability || "").trim())
+          .filter(Boolean);
+        if (avails.length > 0) {
+          if (avails.some(a => /InStock|PreOrder|LimitedAvailability/i.test(a))) {
+            return { oos: false, reason: "jsonld-instock" };
+          }
+          if (avails.every(a => /OutOfStock|SoldOut|Discontinued/i.test(a))) {
+            return { oos: true, reason: "jsonld-oos" };
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  // 2. Meta tag product:availability / og:availability (scoped to main product head)
+  const metaMatch = /<meta\b[^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]+content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(src)
+    || /<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]*>/i.exec(src);
+  if (metaMatch) {
+    const val = metaMatch[1].trim();
+    if (/in\s*stock|instock|available/i.test(val)) return { oos: false, reason: "meta-instock" };
+    if (/out\s*of\s*stock|outofstock|sold\s*out|oos/i.test(val)) return { oos: true, reason: "meta-oos" };
+  }
+
+  // 3. Uncertain: do NOT mark out-of-stock based on generic page text (e.g. related products)
+  return { oos: false, reason: "uncertain-keep-instock" };
+}
 
 const SHOPIFY_PATH_RE = /^(https:\/\/[^/]+\/products\/[^/?#]+)(?:[/?#].*)?$/i;
 const PRIORITY_SHOPIFY_HOSTS = ["dream2000.com", "tradelinestores.com", "switchplus.com.eg", "dubai-phone.com"];
@@ -58,11 +101,7 @@ async function checkHtmlStock(url, timeoutMs = 8000) {
     if (r.status === 404 || r.status === 410) return { oos: true, reason: `HTTP ${r.status}` };
     if (!r.ok) return { oos: false, reason: `skip-${r.status}` };
     const html = (await r.text()).slice(0, 220000);
-    // Schema.org availability is the most authoritative signal on non-Shopify pages
-    if (IN_STOCK_PATTERNS.some(re => re.test(html))) return { oos: false, reason: "schema-instock" };
-    const hit = OOS_PATTERNS.find(re => re.test(html));
-    if (hit) return { oos: true, reason: hit.source.slice(0, 32) };
-    return { oos: false, reason: "ok" };
+    return evaluateProductHtmlStock(html);
   } catch {
     return { oos: false, reason: "timeout" };
   } finally {
@@ -241,7 +280,11 @@ async function main() {
   }));
 }
 
-main().catch(e => {
-  console.error(e);
-  process.exit(1);
-});
+import { pathToFileURL } from "node:url";
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(e => {
+    console.error(e);
+    process.exit(1);
+  });
+}
