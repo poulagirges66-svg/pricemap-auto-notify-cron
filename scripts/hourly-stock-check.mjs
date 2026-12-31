@@ -141,19 +141,27 @@ async function checkShopifyGroup(baseUrl, urls, timeoutMs = 8000) {
     for (const v of prod.variants) {
       if (v && v.id != null) byVariantId.set(String(v.id), v);
     }
+    const priceMap = {};
     const anyVariantAvailable = prod.available && prod.variants.some(v => v && v.available === true);
+    const firstAvailVariant = prod.variants.find(v => v && v.available === true) || prod.variants[0];
     for (const u of urls) {
       const vid = extractVariantId(u);
       if (vid && byVariantId.has(vid)) {
         const v = byVariantId.get(vid);
         if (v.available === false) {
           out[u] = "shopify-variant-oos";
+        } else {
+          const egp = Math.round(Number(v.price || 0) / 100);
+          if (egp >= 100 && egp <= 500000) priceMap[u] = egp;
         }
       } else if (!anyVariantAvailable) {
         out[u] = "shopify-product-oos";
+      } else if (firstAvailVariant) {
+        const egp = Math.round(Number(firstAvailVariant.price || 0) / 100);
+        if (egp >= 100 && egp <= 500000) priceMap[u] = egp;
       }
     }
-    return { handled: true, oosMap: out };
+    return { handled: true, oosMap: out, priceMap };
   } catch {
     return { handled: false, oosMap: out };
   } finally {
@@ -192,8 +200,13 @@ async function collectUrls() {
     }
   }
 
-  // 2. Laptops & Tablets Dream 2000 / Shopify offers
-  for (const [path, key] of [["data/laptops.json", "laptops"], ["data/tablets.json", "tablets"]]) {
+  // 2. Laptops, Tablets, Watches & Earbuds offers (all 5 catalog sections)
+  for (const [path, key] of [
+    ["data/laptops.json", "laptops"],
+    ["data/tablets.json", "tablets"],
+    ["data/watches.json", "watches"],
+    ["data/earbuds.json", "earbuds"]
+  ]) {
     try {
       const r = await fetch(`${SITE}/${path}`);
       if (!r.ok) continue;
@@ -235,6 +248,7 @@ async function main() {
   }
 
   const oosUrls = {};
+  const livePrices = {};
 
   // Phase 1: Fast exact Shopify JSON variant-level checks (grouped by product handle)
   const groupEntries = [...shopifyGroups.entries()];
@@ -245,6 +259,7 @@ async function main() {
     for (const [list, res] of results) {
       if (res.handled) {
         Object.assign(oosUrls, res.oosMap);
+        if (res.priceMap) Object.assign(livePrices, res.priceMap);
       } else {
         // Fallback to HTML check for non-Shopify /products/ sites
         for (const u of list.slice(0, 2)) htmlUrls.push(u);
@@ -252,13 +267,14 @@ async function main() {
     }
   }
 
-  // Phase 2: HTML OOS checks for non-Shopify stores
+  // Phase 2: HTML OOS + JSON-LD live price checks for non-Shopify stores
   const htmlBatch = 8;
   for (let i = 0; i < htmlUrls.length; i += htmlBatch) {
     const batch = htmlUrls.slice(i, i + htmlBatch);
     const results = await Promise.all(batch.map(async u => [u, await checkHtmlStock(u)]));
     for (const [u, res] of results) {
       if (res.oos) oosUrls[u] = res.reason;
+      else if (res.livePrice >= 100 && res.livePrice <= 500000) livePrices[u] = res.livePrice;
     }
   }
 
@@ -268,14 +284,15 @@ async function main() {
       "Content-Type": "application/json",
       "X-PriceMap-Cron-Key": KEY
     },
-    body: JSON.stringify({ checkedCount: urls.length, oosUrls })
+    body: JSON.stringify({ checkedCount: urls.length, oosUrls, livePrices })
   });
   const syncJson = await syncRes.json().catch(() => ({}));
-  console.log("Hourly stock sync:", JSON.stringify({
+  console.log("Hourly stock & price sync:", JSON.stringify({
     checked: urls.length,
     shopifyProducts: shopifyGroups.size,
     htmlChecked: htmlUrls.length,
     oosFound: Object.keys(oosUrls).length,
+    livePricesFound: Object.keys(livePrices).length,
     syncJson
   }));
 }
