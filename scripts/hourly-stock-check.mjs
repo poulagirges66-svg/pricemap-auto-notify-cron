@@ -17,11 +17,19 @@ function findProductNodes(node, out = []) {
   return out;
 }
 
+function extractMetaPrice(src) {
+  const m = /<meta\b[^>]+(?:property|name)\s*=\s*["'](?:product:price:amount|og:price:amount)["'][^>]+content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(src)
+    || /<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:product:price:amount|og:price:amount)["'][^>]*>/i.exec(src);
+  if (!m) return 0;
+  const p = Math.round(Number(String(m[1]).replace(/[^0-9.]/g, "")) || 0);
+  return (p >= 100 && p <= 500000) ? p : 0;
+}
+
 export function evaluateProductHtmlStock(html) {
   const src = String(html || "");
-  if (!src) return { oos: false, reason: "empty-uncertain" };
+  if (!src) return { oos: false, reason: "empty-uncertain", livePrice: 0 };
 
-  // 1. Authoritative JSON-LD @type=Product offers.availability
+  // 1. Authoritative JSON-LD @type=Product offers.availability + offers.price
   const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let m;
   while ((m = ldRe.exec(src)) !== null) {
@@ -38,13 +46,19 @@ export function evaluateProductHtmlStock(html) {
         const avails = offers
           .map(o => String(o?.availability || "").trim())
           .filter(Boolean);
+        const livePrice = offers
+          .map(o => Math.round(Number(String(o?.price ?? o?.lowPrice ?? "").replace(/[^0-9.]/g, "")) || 0))
+          .find(p => p >= 100 && p <= 500000) || extractMetaPrice(src);
         if (avails.length > 0) {
           if (avails.some(a => /InStock|PreOrder|LimitedAvailability/i.test(a))) {
-            return { oos: false, reason: "jsonld-instock" };
+            return { oos: false, reason: "jsonld-instock", livePrice };
           }
           if (avails.every(a => /OutOfStock|SoldOut|Discontinued/i.test(a))) {
-            return { oos: true, reason: "jsonld-oos" };
+            return { oos: true, reason: "jsonld-oos", livePrice: 0 };
           }
+        }
+        if (livePrice > 0) {
+          return { oos: false, reason: "jsonld-price", livePrice };
         }
       }
     } catch {
@@ -53,16 +67,17 @@ export function evaluateProductHtmlStock(html) {
   }
 
   // 2. Meta tag product:availability / og:availability (scoped to main product head)
+  const metaPrice = extractMetaPrice(src);
   const metaMatch = /<meta\b[^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]+content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(src)
     || /<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]*>/i.exec(src);
   if (metaMatch) {
     const val = metaMatch[1].trim();
-    if (/in\s*stock|instock|available/i.test(val)) return { oos: false, reason: "meta-instock" };
-    if (/out\s*of\s*stock|outofstock|sold\s*out|oos/i.test(val)) return { oos: true, reason: "meta-oos" };
+    if (/in\s*stock|instock|available/i.test(val)) return { oos: false, reason: "meta-instock", livePrice: metaPrice };
+    if (/out\s*of\s*stock|outofstock|sold\s*out|oos/i.test(val)) return { oos: true, reason: "meta-oos", livePrice: 0 };
   }
 
   // 3. Uncertain: do NOT mark out-of-stock based on generic page text (e.g. related products)
-  return { oos: false, reason: "uncertain-keep-instock" };
+  return { oos: false, reason: "uncertain-keep-instock", livePrice: metaPrice };
 }
 
 const SHOPIFY_PATH_RE = /^(https:\/\/[^/]+\/products\/[^/?#]+)(?:[/?#].*)?$/i;
