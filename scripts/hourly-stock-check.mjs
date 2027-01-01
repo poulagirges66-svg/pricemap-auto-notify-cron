@@ -116,6 +116,23 @@ function shopifyBaseUrl(rawUrl) {
   return m[1].replace(/\/+$/, "");
 }
 
+export function isSoft404Redirect(originalUrl, finalUrl) {
+  if (!originalUrl || !finalUrl || originalUrl === finalUrl) return false;
+  try {
+    const o = new URL(originalUrl);
+    const f = new URL(finalUrl);
+    const oPath = o.pathname.replace(/\/+$/, "").toLowerCase();
+    const fPath = f.pathname.replace(/\/+$/, "").toLowerCase();
+    if (oPath.length > 8 && (fPath === "" || /^\/(en|ar|eg|egypt-en|egypt-ar|home|index\.html|search|404|not-found)$/.test(fPath))) {
+      return true;
+    }
+    if (/\/(404|not-found|error)\b/.test(fPath) && !/\/(404|not-found|error)\b/.test(oPath)) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function checkHtmlStock(url, timeoutMs = 8000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -130,6 +147,7 @@ async function checkHtmlStock(url, timeoutMs = 8000) {
       }
     });
     if (r.status === 404 || r.status === 410) return { oos: true, reason: `HTTP ${r.status}` };
+    if (isSoft404Redirect(url, r.url)) return { oos: true, reason: "redirect-soft-404" };
     if (!r.ok) return { oos: false, reason: `skip-${r.status}` };
     const html = (await r.text()).slice(0, 600000);
     return evaluateProductHtmlStock(html);
