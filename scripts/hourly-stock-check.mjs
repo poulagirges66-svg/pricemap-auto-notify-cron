@@ -17,21 +17,40 @@ function findProductNodes(node, out = []) {
   return out;
 }
 
-function extractMetaPrice(src) {
-  const m = /<meta\b[^>]+(?:property|name)\s*=\s*["'](?:product:price:amount|og:price:amount)["'][^>]+content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(src)
-    || /<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:product:price:amount|og:price:amount)["'][^>]*>/i.exec(src);
-  if (!m) return 0;
-  const p = Math.round(Number(String(m[1]).replace(/[^0-9.]/g, "")) || 0);
-  return (p >= 100 && p <= 500000) ? p : 0;
+// "12,999.00" / "12999" / 12999 -> 12999. Anything ambiguous -> 0.
+function parsePrice(raw) {
+  const s = String(raw ?? "").trim();
+  if (!/^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(s)) return 0;
+  const p = Math.round(Number(s.replace(/,/g, "")));
+  return p >= 100 && p <= 500000 ? p : 0;
+}
+
+// A price is returned only when every sellable offer agrees on one EGP value.
+function priceFromOffers(offers) {
+  const found = new Set();
+  for (const o of offers) {
+    if (/OutOfStock|SoldOut|Discontinued/i.test(String(o?.availability || ""))) continue;
+    const spec = Array.isArray(o?.priceSpecification) ? o.priceSpecification[0] : o?.priceSpecification;
+    const currency = String(o?.priceCurrency ?? spec?.priceCurrency ?? "").trim().toUpperCase();
+    let raw = o?.price ?? spec?.price;
+    if (raw == null && o?.lowPrice != null && parsePrice(o.lowPrice) === parsePrice(o.highPrice)) raw = o.lowPrice;
+    const p = parsePrice(raw);
+    if (currency !== "EGP" || !p) return 0;
+    found.add(p);
+  }
+  return found.size === 1 ? [...found][0] : 0;
 }
 
 export function evaluateProductHtmlStock(html) {
   const src = String(html || "");
-  if (!src) return { oos: false, reason: "empty-uncertain", livePrice: 0 };
+  if (!src) return { oos: false, reason: "empty-uncertain" };
 
-  // 1. Authoritative JSON-LD @type=Product offers.availability + offers.price
+  // 1. Authoritative JSON-LD @type=Product offers.availability
   const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let m;
+  let livePrice = 0;
+  let sawProduct = false;
+  const withPrice = (res) => (!res.oos && livePrice ? { ...res, livePrice } : res);
   while ((m = ldRe.exec(src)) !== null) {
     try {
       const parsed = JSON.parse(m[1].trim());
@@ -43,22 +62,20 @@ export function evaluateProductHtmlStock(html) {
           : primary.offers
             ? [primary.offers]
             : [];
+        if (!sawProduct) {
+          sawProduct = true;
+          livePrice = priceFromOffers(offers);
+        }
         const avails = offers
           .map(o => String(o?.availability || "").trim())
           .filter(Boolean);
-        const livePrice = offers
-          .map(o => Math.round(Number(String(o?.price ?? o?.lowPrice ?? "").replace(/[^0-9.]/g, "")) || 0))
-          .find(p => p >= 100 && p <= 500000) || extractMetaPrice(src);
         if (avails.length > 0) {
           if (avails.some(a => /InStock|PreOrder|LimitedAvailability/i.test(a))) {
-            return { oos: false, reason: "jsonld-instock", livePrice };
+            return withPrice({ oos: false, reason: "jsonld-instock" });
           }
           if (avails.every(a => /OutOfStock|SoldOut|Discontinued/i.test(a))) {
-            return { oos: true, reason: "jsonld-oos", livePrice: 0 };
+            return { oos: true, reason: "jsonld-oos" };
           }
-        }
-        if (livePrice > 0) {
-          return { oos: false, reason: "jsonld-price", livePrice };
         }
       }
     } catch {
@@ -67,17 +84,16 @@ export function evaluateProductHtmlStock(html) {
   }
 
   // 2. Meta tag product:availability / og:availability (scoped to main product head)
-  const metaPrice = extractMetaPrice(src);
   const metaMatch = /<meta\b[^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]+content\s*=\s*["']([^"']+)["'][^>]*>/i.exec(src)
     || /<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:product:availability|og:availability)["'][^>]*>/i.exec(src);
   if (metaMatch) {
     const val = metaMatch[1].trim();
-    if (/in\s*stock|instock|available/i.test(val)) return { oos: false, reason: "meta-instock", livePrice: metaPrice };
-    if (/out\s*of\s*stock|outofstock|sold\s*out|oos/i.test(val)) return { oos: true, reason: "meta-oos", livePrice: 0 };
+    if (/in\s*stock|instock|available/i.test(val)) return withPrice({ oos: false, reason: "meta-instock" });
+    if (/out\s*of\s*stock|outofstock|sold\s*out|oos/i.test(val)) return { oos: true, reason: "meta-oos" };
   }
 
   // 3. Uncertain: do NOT mark out-of-stock based on generic page text (e.g. related products)
-  return { oos: false, reason: "uncertain-keep-instock", livePrice: metaPrice };
+  return withPrice({ oos: false, reason: "uncertain-keep-instock" });
 }
 
 const SHOPIFY_PATH_RE = /^(https:\/\/[^/]+\/products\/[^/?#]+)(?:[/?#].*)?$/i;
@@ -115,7 +131,7 @@ async function checkHtmlStock(url, timeoutMs = 8000) {
     });
     if (r.status === 404 || r.status === 410) return { oos: true, reason: `HTTP ${r.status}` };
     if (!r.ok) return { oos: false, reason: `skip-${r.status}` };
-    const html = (await r.text()).slice(0, 220000);
+    const html = (await r.text()).slice(0, 600000);
     return evaluateProductHtmlStock(html);
   } catch {
     return { oos: false, reason: "timeout" };
@@ -124,7 +140,7 @@ async function checkHtmlStock(url, timeoutMs = 8000) {
   }
 }
 
-async function checkShopifyGroup(baseUrl, urls, timeoutMs = 8000) {
+export async function checkShopifyGroup(baseUrl, urls, timeoutMs = 8000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const out = {};
@@ -157,23 +173,25 @@ async function checkShopifyGroup(baseUrl, urls, timeoutMs = 8000) {
       if (v && v.id != null) byVariantId.set(String(v.id), v);
     }
     const priceMap = {};
-    const anyVariantAvailable = prod.available && prod.variants.some(v => v && v.available === true);
-    const firstAvailVariant = prod.variants.find(v => v && v.available === true) || prod.variants[0];
+    const available = prod.variants.filter(v => v && v.available === true);
+    const anyVariantAvailable = prod.available && available.length > 0;
+    const egpOf = (v) => {
+      const egp = Math.round(Number(v?.price || 0) / 100);
+      return egp >= 100 && egp <= 500000 ? egp : 0;
+    };
+    // Without a variant in the link, the price is only known if all available variants share it.
+    const sharedPrices = new Set(available.map(egpOf));
+    const sharedPrice = sharedPrices.size === 1 ? [...sharedPrices][0] : 0;
     for (const u of urls) {
       const vid = extractVariantId(u);
-      if (vid && byVariantId.has(vid)) {
-        const v = byVariantId.get(vid);
-        if (v.available === false) {
-          out[u] = "shopify-variant-oos";
-        } else {
-          const egp = Math.round(Number(v.price || 0) / 100);
-          if (egp >= 100 && egp <= 500000) priceMap[u] = egp;
-        }
+      const v = vid ? byVariantId.get(vid) : null;
+      if (v) {
+        if (v.available === false) out[u] = "shopify-variant-oos";
+        else if (egpOf(v)) priceMap[u] = egpOf(v);
       } else if (!anyVariantAvailable) {
         out[u] = "shopify-product-oos";
-      } else if (firstAvailVariant) {
-        const egp = Math.round(Number(firstAvailVariant.price || 0) / 100);
-        if (egp >= 100 && egp <= 500000) priceMap[u] = egp;
+      } else if (!vid && sharedPrice) {
+        priceMap[u] = sharedPrice;
       }
     }
     return { handled: true, oosMap: out, priceMap };
@@ -184,7 +202,17 @@ async function checkShopifyGroup(baseUrl, urls, timeoutMs = 8000) {
   }
 }
 
-async function collectUrls() {
+// Per-run limits. Anything above the limit is covered by the following runs.
+const SHOPIFY_PER_RUN = 600;
+const OTHER_PER_RUN = 300;
+
+export function rotateWindow(list, size, runIndex) {
+  if (list.length <= size) return list.slice();
+  const start = (runIndex * size) % list.length;
+  return list.slice(start, start + size).concat(list.slice(0, Math.max(0, start + size - list.length)));
+}
+
+export async function collectUrls(runIndex = Math.floor(Date.now() / 3_600_000)) {
   const priorityUrls = [];
   const otherUrls = [];
   const seen = new Set();
@@ -201,7 +229,7 @@ async function collectUrls() {
     }
   };
 
-  // 1. Phones prices.json (prioritize multi-offer popular phones)
+  // 1. Phones prices.json (multi-offer popular phones first)
   const pricesRes = await fetch(`${SITE}/data/prices.json`);
   if (!pricesRes.ok) throw new Error(`prices.json HTTP ${pricesRes.status}`);
   const root = await pricesRes.json();
@@ -215,35 +243,38 @@ async function collectUrls() {
     }
   }
 
-  // 2. Laptops, Tablets, Watches & Earbuds offers (all 5 catalog sections)
+  // 2. Laptops, tablets, watches & headphones (same files the app reads)
   for (const [path, key] of [
     ["data/laptops.json", "laptops"],
     ["data/tablets.json", "tablets"],
     ["data/watches.json", "watches"],
-    ["data/earbuds.json", "earbuds"]
+    ["data/headphones.json", "headphones"]
   ]) {
     try {
       const r = await fetch(`${SITE}/${path}`);
-      if (!r.ok) continue;
+      if (!r.ok) {
+        console.warn(`${path}: HTTP ${r.status}`);
+        continue;
+      }
       const d = await r.json();
       const arr = Array.isArray(d?.[key]) ? d[key] : [];
       for (const item of arr) {
         const offers = Array.isArray(item?.o) ? item.o : (Array.isArray(item?.offers) ? item.offers : []);
         for (const o of offers) {
           if (!Array.isArray(o) || o[2] === 0) continue;
-          const u = String(o[3] || "").trim();
-          if (PRIORITY_SHOPIFY_HOSTS.some(h => u.toLowerCase().includes(h))) {
-            addUrl(u);
-          }
+          addUrl(o[3]);
         }
       }
-    } catch {
-      // Non-fatal
+    } catch (e) {
+      console.warn(`${path}: ${e.message}`);
     }
   }
 
-  // Check ALL priority Shopify store URLs (Dream 2000, Tradeline, etc.) up to 600 + top 80 non-Shopify URLs
-  return [...priorityUrls.slice(0, 600), ...otherUrls.slice(0, 80)];
+  console.log(`Store links found: ${priorityUrls.length} Shopify, ${otherUrls.length} other`);
+  return [
+    ...rotateWindow(priorityUrls, SHOPIFY_PER_RUN, runIndex),
+    ...rotateWindow(otherUrls, OTHER_PER_RUN, runIndex)
+  ];
 }
 
 async function main() {
@@ -264,6 +295,8 @@ async function main() {
 
   const oosUrls = {};
   const livePrices = {};
+  // URLs that got a definite answer this run; the server keeps older results for the rest.
+  const okUrls = new Set();
 
   // Phase 1: Fast exact Shopify JSON variant-level checks (grouped by product handle)
   const groupEntries = [...shopifyGroups.entries()];
@@ -273,11 +306,12 @@ async function main() {
     const results = await Promise.all(slice.map(async ([base, list]) => [list, await checkShopifyGroup(base, list)]));
     for (const [list, res] of results) {
       if (res.handled) {
+        for (const u of list) okUrls.add(u);
         Object.assign(oosUrls, res.oosMap);
         if (res.priceMap) Object.assign(livePrices, res.priceMap);
       } else {
         // Fallback to HTML check for non-Shopify /products/ sites
-        for (const u of list.slice(0, 2)) htmlUrls.push(u);
+        htmlUrls.push(...list);
       }
     }
   }
@@ -288,6 +322,7 @@ async function main() {
     const batch = htmlUrls.slice(i, i + htmlBatch);
     const results = await Promise.all(batch.map(async u => [u, await checkHtmlStock(u)]));
     for (const [u, res] of results) {
+      if (res.oos || /^(jsonld|meta)-/.test(res.reason)) okUrls.add(u);
       if (res.oos) oosUrls[u] = res.reason;
       else if (res.livePrice >= 100 && res.livePrice <= 500000) livePrices[u] = res.livePrice;
     }
@@ -299,17 +334,20 @@ async function main() {
       "Content-Type": "application/json",
       "X-PriceMap-Cron-Key": KEY
     },
-    body: JSON.stringify({ checkedCount: urls.length, oosUrls, livePrices })
+    body: JSON.stringify({ checkedCount: urls.length, oosUrls, livePrices, okUrls: [...okUrls] })
   });
   const syncJson = await syncRes.json().catch(() => ({}));
   console.log("Hourly stock & price sync:", JSON.stringify({
     checked: urls.length,
+    verified: okUrls.size,
     shopifyProducts: shopifyGroups.size,
     htmlChecked: htmlUrls.length,
     oosFound: Object.keys(oosUrls).length,
     livePricesFound: Object.keys(livePrices).length,
     syncJson
   }));
+  // A rejected upload must show as a failed run, not a green one.
+  if (!syncRes.ok) throw new Error(`stock-sync HTTP ${syncRes.status}`);
 }
 
 import { pathToFileURL } from "node:url";
